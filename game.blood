@@ -1,0 +1,449 @@
+/// Red Drift: game rules for a one-screen asteroid shooter.
+///
+/// Blood has no mutable globals, so the host owns one flat `[f32]` and lends it to every call.
+/// The host reads the same array to draw. Nothing here allocates.
+///
+/// Header: 0 rng, 1 width, 2 height, 3 score, 4 lives, 5 wave, 6 mode (0 title, 1 play, 2 over),
+/// 7 x, 8 y, 9 vx, 10 vy, 11 angle, 12 gun cooldown, 13 shield, 14 respawn timer, 15 events,
+/// 16 next-wave timer, 17 shake, 18 thrusting, 19 saucer on, 20 sx, 21 sy, 22 svx, 23 svy,
+/// 24 saucer gun, 25 saucer timer, 26 next extra life.
+/// Events (bits): 1 shot, 2 small hit, 4 big hit, 8 ship lost, 16 new wave, 32 saucer, 64 extra life.
+namespace red_drift
+
+const STATE_LEN: u64 = 1384
+const SHOTS: u64 = 32
+const SHOT_N: u64 = 12
+const ROCKS: u64 = 104
+const ROCK_N: u64 = 64
+const BITS: u64 = 616
+const BIT_N: u64 = 128
+const TAU: f32 = 6.2831855
+const TURN: f32 = 4.6
+const THRUST: f32 = 430.0
+const SHIP_R: f32 = 12.0
+
+/// Next random number in 0..1. The seed stays below 65537, so an f32 holds it exactly.
+priv fn rnd(mut g: [f32]) -> f32 {
+    let s: u32 = (g[0].to_u32() * 75 + 74) % 65537
+    g[0] = s.to_f32()
+    return s.to_f32() / 65537.0
+}
+
+priv fn wrap(v: f32, size: f32) -> f32 {
+    if v < 0.0 { return v + size }
+    if v >= size { return v - size }
+    return v
+}
+
+/// Shortest signed distance on a wrapping axis.
+priv fn gap(a: f32, b: f32, size: f32) -> f32 {
+    let d: f32 = a - b
+    if d > size * 0.5 { return d - size }
+    if d < size * -0.5 { return d + size }
+    return d
+}
+
+priv fn near(g: [f32], ax: f32, ay: f32, bx: f32, by: f32, r: f32) -> bool {
+    let dx: f32 = gap(ax, bx, g[1])
+    let dy: f32 = gap(ay, by, g[2])
+    return dx * dx + dy * dy < r * r
+}
+
+pub fn rock_radius(size: f32) -> f32 {
+    if size > 2.5 { return 46.0 }
+    if size > 1.5 { return 26.0 }
+    return 14.0
+}
+
+priv fn signal(mut g: [f32], bit: u32) {
+    let e: u32 = g[15].to_u32()
+    g[15] = (e | bit).to_f32()
+}
+
+priv fn burst(mut g: [f32], x: f32, y: f32, count: u64, speed: f32) {
+    let left: u64 = count
+    let i: u64 = 0
+    while i < BIT_N {
+        if left == 0 { return }
+        let p: u64 = BITS + i * 6
+        if g[p] <= 0.0 {
+            let a: f32 = rnd(mut g) * TAU
+            let v: f32 = speed * (0.25 + rnd(mut g))
+            let life: f32 = 0.35 + rnd(mut g) * 0.6
+            g[p] = life
+            g[p + 1] = x
+            g[p + 2] = y
+            g[p + 3] = std.f32.cos(a) * v
+            g[p + 4] = std.f32.sin(a) * v
+            g[p + 5] = life
+            left -= 1
+        }
+        i += 1
+    }
+}
+
+priv fn spawn_rock(mut g: [f32], size: f32, x: f32, y: f32) {
+    let i: u64 = 0
+    while i < ROCK_N {
+        let r: u64 = ROCKS + i * 8
+        if g[r] == 0.0 {
+            let a: f32 = rnd(mut g) * TAU
+            let v: f32 = (34.0 + rnd(mut g) * 46.0) * (1.0 + (3.0 - size) * 0.45) + g[5] * 3.0
+            g[r] = size
+            g[r + 1] = x
+            g[r + 2] = y
+            g[r + 3] = std.f32.cos(a) * v
+            g[r + 4] = std.f32.sin(a) * v
+            g[r + 5] = rnd(mut g) * TAU
+            g[r + 6] = (rnd(mut g) - 0.5) * 2.4
+            g[r + 7] = rnd(mut g) * 1000.0
+            return
+        }
+        i += 1
+    }
+}
+
+/// Spawns a wave along the edges, away from the ship.
+priv fn start_wave(mut g: [f32]) {
+    g[5] = g[5] + 1.0
+    let count: f32 = std.f32.floor(std.num.min(g[5] + 3.0, 11.0))
+    let n: f32 = 0.0
+    while n < count {
+        let x: f32 = wrap(g[7] + g[1] * (0.32 + rnd(mut g) * 0.36), g[1])
+        let y: f32 = wrap(g[8] + g[2] * (0.32 + rnd(mut g) * 0.36), g[2])
+        spawn_rock(mut g, 3.0, x, y)
+        n += 1.0
+    }
+    g[16] = 0.0
+    signal(mut g, 16)
+}
+
+priv fn place_ship(mut g: [f32]) {
+    g[7] = g[1] * 0.5
+    g[8] = g[2] * 0.5
+    g[9] = 0.0
+    g[10] = 0.0
+    g[11] = TAU * -0.25
+    g[12] = 0.0
+    g[13] = 2.5
+    g[14] = 0.0
+}
+
+priv fn start_game(mut g: [f32]) {
+    let i: u64 = 3
+    while i < STATE_LEN {
+        g[i] = 0.0
+        i += 1
+    }
+    g[4] = 3.0
+    g[6] = 1.0
+    g[25] = 14.0
+    g[26] = 10000.0
+    place_ship(mut g)
+    start_wave(mut g)
+}
+
+priv fn add_score(mut g: [f32], points: f32) {
+    g[3] = g[3] + points
+    if g[3] >= g[26] {
+        g[26] = g[26] + 10000.0
+        g[4] = g[4] + 1.0
+        signal(mut g, 64)
+    }
+}
+
+/// Fires from (x, y). `owner` is 1 for the ship and 2 for the saucer.
+priv fn fire(mut g: [f32], x: f32, y: f32, a: f32, vx: f32, vy: f32, owner: f32) {
+    let i: u64 = 0
+    while i < SHOT_N {
+        let b: u64 = SHOTS + i * 6
+        if g[b] <= 0.0 {
+            let speed: f32 = if owner == 1.0 { 560.0 } else { 300.0 }
+            g[b] = if owner == 1.0 { 0.85 } else { 1.6 }
+            g[b + 1] = x
+            g[b + 2] = y
+            g[b + 3] = std.f32.cos(a) * speed + vx
+            g[b + 4] = std.f32.sin(a) * speed + vy
+            g[b + 5] = owner
+            signal(mut g, 1)
+            return
+        }
+        i += 1
+    }
+}
+
+priv fn break_rock(mut g: [f32], r: u64, scored: bool) {
+    let size: f32 = g[r]
+    let x: f32 = g[r + 1]
+    let y: f32 = g[r + 2]
+    g[r] = 0.0
+    if size > 1.5 {
+        spawn_rock(mut g, size - 1.0, x, y)
+        spawn_rock(mut g, size - 1.0, x, y)
+    }
+    burst(mut g, x, y, (size * 6.0).to_u64(), 60.0 + size * 40.0)
+    if size > 2.5 { signal(mut g, 4) } else { signal(mut g, 2) }
+    if scored {
+        let points: f32 = if size > 2.5 { 20.0 } else if size > 1.5 { 50.0 } else { 100.0 }
+        add_score(mut g, points)
+    }
+}
+
+priv fn lose_ship(mut g: [f32]) {
+    burst(mut g, g[7], g[8], 40, 230.0)
+    g[4] = g[4] - 1.0
+    g[14] = 1.8
+    g[17] = 1.0
+    g[18] = 0.0
+    signal(mut g, 8)
+}
+
+/// Turns toward `aim` by at most `limit` radians, the short way round.
+priv fn turn_toward(a: f32, aim: f32, limit: f32) -> f32 {
+    let s: f32 = std.f32.sin(aim - a)
+    let c: f32 = std.f32.cos(aim - a)
+    if c > 0.0 && std.f32.abs(s) <= limit { return aim }
+    if s >= 0.0 { return a + limit }
+    return a - limit
+}
+
+/// Keys are bits: 1 left, 2 right, 4 thrust, 8 fire, 32 steer toward `aim`.
+priv fn fly(mut g: [f32], keys: u32, aim: f32, dt: f32) {
+    let a: f32 = g[11]
+    if (keys & 1) != 0 { a -= TURN * dt }
+    if (keys & 2) != 0 { a += TURN * dt }
+    if (keys & 32) != 0 { a = turn_toward(a, aim, TURN * 2.0 * dt) }
+    g[11] = a
+    g[18] = 0.0
+    if (keys & 4) != 0 {
+        g[9] = g[9] + std.f32.cos(a) * THRUST * dt
+        g[10] = g[10] + std.f32.sin(a) * THRUST * dt
+        g[18] = 1.0
+    }
+    let drag: f32 = 1.0 - 0.55 * dt
+    g[9] = g[9] * drag
+    g[10] = g[10] * drag
+    g[7] = wrap(g[7] + g[9] * dt, g[1])
+    g[8] = wrap(g[8] + g[10] * dt, g[2])
+    g[13] = std.num.max(g[13] - dt, 0.0)
+    g[12] = std.num.max(g[12] - dt, 0.0)
+    if (keys & 8) != 0 && g[12] <= 0.0 {
+        let nx: f32 = wrap(g[7] + std.f32.cos(a) * 17.0, g[1])
+        let ny: f32 = wrap(g[8] + std.f32.sin(a) * 17.0, g[2])
+        fire(mut g, nx, ny, a, g[9] * 0.4, g[10] * 0.4, 1.0)
+        g[12] = 0.19
+    }
+}
+
+priv fn move_saucer(mut g: [f32], dt: f32) {
+    if g[19] == 0.0 {
+        g[25] = g[25] - dt
+        if g[25] <= 0.0 {
+            let from_left: bool = rnd(mut g) < 0.5
+            g[19] = 1.0
+            g[20] = if from_left { 0.0 } else { g[1] }
+            g[21] = g[2] * (0.15 + rnd(mut g) * 0.7)
+            g[22] = if from_left { 95.0 } else { -95.0 }
+            g[23] = 0.0
+            g[24] = 1.2
+            signal(mut g, 32)
+        }
+        return
+    }
+    g[20] = g[20] + g[22] * dt
+    g[21] = wrap(g[21] + g[23] * dt, g[2])
+    if rnd(mut g) < dt * 0.9 { g[23] = (rnd(mut g) - 0.5) * 130.0 }
+    if g[20] < -30.0 || g[20] > g[1] + 30.0 {
+        g[19] = 0.0
+        g[25] = 12.0 + rnd(mut g) * 10.0
+        return
+    }
+    g[24] = g[24] - dt
+    if g[24] <= 0.0 && g[14] <= 0.0 {
+        let dx: f32 = g[7] - g[20]
+        let dy: f32 = g[8] - g[21]
+        let d: f32 = std.f32.sqrt(dx * dx + dy * dy) + 1.0
+        let miss: f32 = (rnd(mut g) - 0.5) * 0.7
+        let ux: f32 = dx / d
+        let uy: f32 = dy / d
+        fire_at(mut g, ux, uy, miss)
+        g[24] = 1.5
+    }
+}
+
+/// Saucer shot along a unit vector, rotated by a small error angle.
+priv fn fire_at(mut g: [f32], ux: f32, uy: f32, miss: f32) {
+    let c: f32 = std.f32.cos(miss)
+    let s: f32 = std.f32.sin(miss)
+    let vx: f32 = (ux * c - uy * s) * 300.0
+    let vy: f32 = (ux * s + uy * c) * 300.0
+    fire(mut g, g[20], g[21], 0.0, vx - 300.0, vy, 2.0)
+}
+
+priv fn kill_saucer(mut g: [f32], scored: bool) {
+    burst(mut g, g[20], g[21], 24, 190.0)
+    g[19] = 0.0
+    g[25] = 12.0 + rnd(mut g) * 10.0
+    signal(mut g, 4)
+    if scored { add_score(mut g, 300.0) }
+}
+
+priv fn drift(mut g: [f32], dt: f32) {
+    let i: u64 = 0
+    while i < ROCK_N {
+        let r: u64 = ROCKS + i * 8
+        if g[r] > 0.0 {
+            g[r + 1] = wrap(g[r + 1] + g[r + 3] * dt, g[1])
+            g[r + 2] = wrap(g[r + 2] + g[r + 4] * dt, g[2])
+            g[r + 5] = g[r + 5] + g[r + 6] * dt
+        }
+        i += 1
+    }
+    i = 0
+    while i < SHOT_N {
+        let b: u64 = SHOTS + i * 6
+        if g[b] > 0.0 {
+            g[b] = g[b] - dt
+            g[b + 1] = wrap(g[b + 1] + g[b + 3] * dt, g[1])
+            g[b + 2] = wrap(g[b + 2] + g[b + 4] * dt, g[2])
+        }
+        i += 1
+    }
+    i = 0
+    while i < BIT_N {
+        let p: u64 = BITS + i * 6
+        if g[p] > 0.0 {
+            g[p] = g[p] - dt
+            g[p + 1] = g[p + 1] + g[p + 3] * dt
+            g[p + 2] = g[p + 2] + g[p + 4] * dt
+        }
+        i += 1
+    }
+    g[17] = std.num.max(g[17] - dt * 2.2, 0.0)
+}
+
+/// Index of the first rock within `r` of a point, or STATE_LEN when there is none.
+priv fn rock_at(g: [f32], x: f32, y: f32, r: f32) -> u64 {
+    let i: u64 = 0
+    while i < ROCK_N {
+        let k: u64 = ROCKS + i * 8
+        if g[k] > 0.0 {
+            if near(g, x, y, g[k + 1], g[k + 2], r + rock_radius(g[k])) { return k }
+        }
+        i += 1
+    }
+    return STATE_LEN
+}
+
+priv fn collide(mut g: [f32]) {
+    let i: u64 = 0
+    while i < SHOT_N {
+        let b: u64 = SHOTS + i * 6
+        if g[b] > 0.0 {
+            let mine: bool = g[b + 5] == 1.0
+            let k: u64 = rock_at(g, g[b + 1], g[b + 2], 2.0)
+            if k < STATE_LEN {
+                g[b] = 0.0
+                break_rock(mut g, k, mine)
+            } else if mine && g[19] > 0.0 {
+                if near(g, g[b + 1], g[b + 2], g[20], g[21], 20.0) {
+                    g[b] = 0.0
+                    kill_saucer(mut g, true)
+                }
+            } else if !mine && g[14] <= 0.0 && g[13] <= 0.0 {
+                if near(g, g[b + 1], g[b + 2], g[7], g[8], SHIP_R) {
+                    g[b] = 0.0
+                    lose_ship(mut g)
+                }
+            }
+        }
+        i += 1
+    }
+    if g[14] > 0.0 || g[13] > 0.0 { return }
+    let hit: u64 = rock_at(g, g[7], g[8], SHIP_R - 3.0)
+    if hit < STATE_LEN {
+        break_rock(mut g, hit, true)
+        lose_ship(mut g)
+        return
+    }
+    if g[19] > 0.0 {
+        if near(g, g[7], g[8], g[20], g[21], SHIP_R + 16.0) {
+            kill_saucer(mut g, true)
+            lose_ship(mut g)
+        }
+    }
+}
+
+priv fn rocks_left(g: [f32]) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < ROCK_N {
+        if g[ROCKS + i * 8] > 0.0 { n += 1 }
+        i += 1
+    }
+    return n
+}
+
+/// Clears the array and shows rocks drifting behind the title.
+@export("rocks_init")
+pub fn rocks_init(mut g: [f32], w: f32, h: f32, seed: u32) {
+    if g.len() < STATE_LEN { return }
+    let i: u64 = 0
+    while i < STATE_LEN {
+        g[i] = 0.0
+        i += 1
+    }
+    g[0] = (seed % 65537).to_f32()
+    g[1] = w
+    g[2] = h
+    place_ship(mut g)
+    start_wave(mut g)
+    g[15] = 0.0
+}
+
+/// Starts a new game, keeping the world size and random seed.
+@export("rocks_start")
+pub fn rocks_start(mut g: [f32]) {
+    if g.len() < STATE_LEN { return }
+    start_game(mut g)
+}
+
+/// Advances one fixed step.
+@export("rocks_step")
+pub fn rocks_step(mut g: [f32], keys: u32, aim: f32, dt: f32) {
+    if g.len() < STATE_LEN { return }
+    drift(mut g, dt)
+    if g[6] != 1.0 { return }
+    if g[14] > 0.0 {
+        g[14] = g[14] - dt
+        if g[14] <= 0.0 {
+            if g[4] <= 0.0 {
+                g[6] = 2.0
+                g[14] = 0.0
+                g[19] = 0.0
+                return
+            }
+            place_ship(mut g)
+        }
+    } else {
+        fly(mut g, keys, aim, dt)
+    }
+    move_saucer(mut g, dt)
+    collide(mut g)
+    if rocks_left(g) == 0 {
+        g[16] = g[16] + dt
+        if g[16] > 1.4 { start_wave(mut g) }
+    }
+}
+
+/// Entry point; reaches every export so the linker keeps them.
+@export("rocks_root")
+pub fn root(flag: u32) -> u32 {
+    if flag == 0x4257_4f50 {
+        let g: [f32; 1384] = [0.0f32; 1384]
+        rocks_init(mut g, 800.0, 600.0, 1)
+        rocks_start(mut g)
+        rocks_step(mut g, 0, 0.0, 0.008)
+    }
+    return 0x4257_4f50
+}

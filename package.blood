@@ -1,0 +1,9 @@
+/// Zero-import asteroid shooter. All state lives in one caller-owned f32 array.
+Package {
+    name: "red_drift"
+    src: "."
+    entry: "red_drift.root"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["rocks_*"] }
+}

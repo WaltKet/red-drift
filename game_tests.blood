@@ -1,0 +1,23 @@
+namespace red_drift
+
+test "a new game has four large rocks, three lives and a shield" {
+    let g: [f32; 1384] = [0.0f32; 1384]
+    rocks_init(mut g, 800.0, 600.0, 7)
+    rocks_start(mut g)
+    assert g[4] == 3.0
+    assert g[5] == 1.0
+    assert g[13] > 2.0
+    assert g[104] == 3.0
+    assert g[128] == 3.0
+    assert g[136] == 0.0
+}
+
+test "thrust moves the ship and wrapping keeps it on screen" {
+    let g: [f32; 1384] = [0.0f32; 1384]
+    rocks_init(mut g, 800.0, 600.0, 7)
+    rocks_start(mut g)
+    for _ in 0..200 { rocks_step(mut g, 4, 0.0, 0.008) }
+    assert g[8] != 300.0
+    assert g[8] >= 0.0
+    assert g[8] < 600.0
+}

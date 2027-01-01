@@ -1,0 +1,558 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Red Drift</title>
+<meta name="claude:search" content="Red Drift is a one-screen arcade space shooter in the asteroid-blasting genre. The player turns, thrusts and shoots drifting rocks that split into smaller ones, and dodges a saucer. Bone-white line art on a deep blood-red field. Works with keyboard or touch.">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Big+Shoulders+Display:wght@600;900&display=swap">
+<style>
+:root{--bg:#2a060b;--bone:#f6e7d2;--hot:#ff5136}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;color-scheme:dark;background:var(--bg);color:var(--bone);font:600 20px/1.3 "Big Shoulders Display","Arial Narrow",Impact,sans-serif;overflow:hidden;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+#hud{position:fixed;inset:0 0 auto;padding:12px 16px;display:flex;gap:18px;align-items:center;pointer-events:none}
+#score{font-size:40px;font-weight:900;line-height:1;font-variant-numeric:tabular-nums}
+#lives{display:flex;gap:5px}#lives svg{width:16px;height:20px;fill:none;stroke:var(--bone);stroke-width:2}
+#hud .r{margin-left:auto;display:flex;gap:4px;pointer-events:auto}
+button{font:inherit;color:inherit;background:none;border:0;min-width:44px;min-height:44px;padding:0 10px;cursor:pointer;border-radius:6px}
+button:focus-visible{outline:2px solid var(--hot)}
+#card{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:70px 20px 20px;pointer-events:none}
+#card[hidden]{display:none}
+h1{margin:0;font-size:clamp(72px,19vw,190px);line-height:.86;font-weight:900}
+#sub{margin:14px 0 22px;font-size:24px}
+#go{pointer-events:auto;background:var(--hot);color:#2a060b;font-weight:900;font-size:28px;padding:10px 34px}
+#how{margin:22px 0 0;max-width:34ch}
+#wave{position:fixed;top:24%;width:100%;text-align:center;font-size:44px;font-weight:900;opacity:0;transition:opacity .35s;pointer-events:none}
+#wave.on{opacity:1}
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="Game playfield"></canvas>
+<div id="hud"><span id="score">0</span><span id="lives" role="img" aria-label="Lives"></span>
+<span class="r"><button id="mute" aria-pressed="false">Sound on</button><button id="pause">Pause</button></span></div>
+<div id="wave" aria-live="polite"></div>
+<div id="card"><h1 id="title">Red Drift</h1><p id="sub"></p><button id="go">Play</button><p id="how"></p></div>
+<script>
+// Game rules, translated line by line from game.blood
+const STATE_LEN = 1384
+const SHOTS = 32
+const SHOT_N = 12
+const ROCKS = 104
+const ROCK_N = 64
+const BITS = 616
+const BIT_N = 128
+const TAU = 6.2831855
+const TURN = 4.6
+const THRUST = 430.0
+const SHIP_R = 12.0
+
+function rnd(g) {
+    let s = (Math.trunc(g[0]) * 75 + 74) % 65537
+    g[0] = s
+    return s / 65537.0
+}
+
+function wrap(v, size) {
+    if (v < 0.0) { return v + size }
+    if (v >= size) { return v - size }
+    return v
+}
+
+function gap(a, b, size) {
+    let d = a - b
+    if (d > size * 0.5) { return d - size }
+    if (d < size * -0.5) { return d + size }
+    return d
+}
+
+function near(g, ax, ay, bx, by, r) {
+    let dx = gap(ax, bx, g[1])
+    let dy = gap(ay, by, g[2])
+    return dx * dx + dy * dy < r * r
+}
+
+function rock_radius(size) {
+    if (size > 2.5) { return 46.0 }
+    if (size > 1.5) { return 26.0 }
+    return 14.0
+}
+
+function signal(g, bit) {
+    let e = Math.trunc(g[15])
+    g[15] = (e | bit)
+}
+
+function burst(g, x, y, count, speed) {
+    let left = count
+    let i = 0
+    while (i < BIT_N) {
+        if (left == 0) { return }
+        let p = BITS + i * 6
+        if (g[p] <= 0.0) {
+            let a = rnd(g) * TAU
+            let v = speed * (0.25 + rnd(g))
+            let life = 0.35 + rnd(g) * 0.6
+            g[p] = life
+            g[p + 1] = x
+            g[p + 2] = y
+            g[p + 3] = Math.cos(a) * v
+            g[p + 4] = Math.sin(a) * v
+            g[p + 5] = life
+            left -= 1
+        }
+        i += 1
+    }
+}
+
+function spawn_rock(g, size, x, y) {
+    let i = 0
+    while (i < ROCK_N) {
+        let r = ROCKS + i * 8
+        if (g[r] == 0.0) {
+            let a = rnd(g) * TAU
+            let v = (34.0 + rnd(g) * 46.0) * (1.0 + (3.0 - size) * 0.45) + g[5] * 3.0
+            g[r] = size
+            g[r + 1] = x
+            g[r + 2] = y
+            g[r + 3] = Math.cos(a) * v
+            g[r + 4] = Math.sin(a) * v
+            g[r + 5] = rnd(g) * TAU
+            g[r + 6] = (rnd(g) - 0.5) * 2.4
+            g[r + 7] = rnd(g) * 1000.0
+            return
+        }
+        i += 1
+    }
+}
+
+function start_wave(g) {
+    g[5] = g[5] + 1.0
+    let count = Math.floor(Math.min(g[5] + 3.0, 11.0))
+    let n = 0.0
+    while (n < count) {
+        let x = wrap(g[7] + g[1] * (0.32 + rnd(g) * 0.36), g[1])
+        let y = wrap(g[8] + g[2] * (0.32 + rnd(g) * 0.36), g[2])
+        spawn_rock(g, 3.0, x, y)
+        n += 1.0
+    }
+    g[16] = 0.0
+    signal(g, 16)
+}
+
+function place_ship(g) {
+    g[7] = g[1] * 0.5
+    g[8] = g[2] * 0.5
+    g[9] = 0.0
+    g[10] = 0.0
+    g[11] = TAU * -0.25
+    g[12] = 0.0
+    g[13] = 2.5
+    g[14] = 0.0
+}
+
+function start_game(g) {
+    let i = 3
+    while (i < STATE_LEN) {
+        g[i] = 0.0
+        i += 1
+    }
+    g[4] = 3.0
+    g[6] = 1.0
+    g[25] = 14.0
+    g[26] = 10000.0
+    place_ship(g)
+    start_wave(g)
+}
+
+function add_score(g, points) {
+    g[3] = g[3] + points
+    if (g[3] >= g[26]) {
+        g[26] = g[26] + 10000.0
+        g[4] = g[4] + 1.0
+        signal(g, 64)
+    }
+}
+
+function fire(g, x, y, a, vx, vy, owner) {
+    let i = 0
+    while (i < SHOT_N) {
+        let b = SHOTS + i * 6
+        if (g[b] <= 0.0) {
+            let speed = (owner == 1.0) ? 560.0 : 300.0
+            g[b] = (owner == 1.0) ? 0.85 : 1.6
+            g[b + 1] = x
+            g[b + 2] = y
+            g[b + 3] = Math.cos(a) * speed + vx
+            g[b + 4] = Math.sin(a) * speed + vy
+            g[b + 5] = owner
+            signal(g, 1)
+            return
+        }
+        i += 1
+    }
+}
+
+function break_rock(g, r, scored) {
+    let size = g[r]
+    let x = g[r + 1]
+    let y = g[r + 2]
+    g[r] = 0.0
+    if (size > 1.5) {
+        spawn_rock(g, size - 1.0, x, y)
+        spawn_rock(g, size - 1.0, x, y)
+    }
+    burst(g, x, y, Math.trunc((size * 6.0)), 60.0 + size * 40.0)
+    if (size > 2.5) { signal(g, 4) } else { signal(g, 2) }
+    if (scored) {
+        let points = (size > 2.5) ? 20.0 : (size > 1.5) ? 50.0 : 100.0
+        add_score(g, points)
+    }
+}
+
+function lose_ship(g) {
+    burst(g, g[7], g[8], 40, 230.0)
+    g[4] = g[4] - 1.0
+    g[14] = 1.8
+    g[17] = 1.0
+    g[18] = 0.0
+    signal(g, 8)
+}
+
+function turn_toward(a, aim, limit) {
+    let s = Math.sin(aim - a)
+    let c = Math.cos(aim - a)
+    if (c > 0.0 && Math.abs(s) <= limit) { return aim }
+    if (s >= 0.0) { return a + limit }
+    return a - limit
+}
+
+function fly(g, keys, aim, dt) {
+    let a = g[11]
+    if ((keys & 1) != 0) { a -= TURN * dt }
+    if ((keys & 2) != 0) { a += TURN * dt }
+    if ((keys & 32) != 0) { a = turn_toward(a, aim, TURN * 2.0 * dt) }
+    g[11] = a
+    g[18] = 0.0
+    if ((keys & 4) != 0) {
+        g[9] = g[9] + Math.cos(a) * THRUST * dt
+        g[10] = g[10] + Math.sin(a) * THRUST * dt
+        g[18] = 1.0
+    }
+    let drag = 1.0 - 0.55 * dt
+    g[9] = g[9] * drag
+    g[10] = g[10] * drag
+    g[7] = wrap(g[7] + g[9] * dt, g[1])
+    g[8] = wrap(g[8] + g[10] * dt, g[2])
+    g[13] = Math.max(g[13] - dt, 0.0)
+    g[12] = Math.max(g[12] - dt, 0.0)
+    if ((keys & 8) != 0 && g[12] <= 0.0) {
+        let nx = wrap(g[7] + Math.cos(a) * 17.0, g[1])
+        let ny = wrap(g[8] + Math.sin(a) * 17.0, g[2])
+        fire(g, nx, ny, a, g[9] * 0.4, g[10] * 0.4, 1.0)
+        g[12] = 0.19
+    }
+}
+
+function move_saucer(g, dt) {
+    if (g[19] == 0.0) {
+        g[25] = g[25] - dt
+        if (g[25] <= 0.0) {
+            let from_left = rnd(g) < 0.5
+            g[19] = 1.0
+            g[20] = (from_left) ? 0.0 : g[1]
+            g[21] = g[2] * (0.15 + rnd(g) * 0.7)
+            g[22] = (from_left) ? 95.0 : -95.0
+            g[23] = 0.0
+            g[24] = 1.2
+            signal(g, 32)
+        }
+        return
+    }
+    g[20] = g[20] + g[22] * dt
+    g[21] = wrap(g[21] + g[23] * dt, g[2])
+    if (rnd(g) < dt * 0.9) { g[23] = (rnd(g) - 0.5) * 130.0 }
+    if (g[20] < -30.0 || g[20] > g[1] + 30.0) {
+        g[19] = 0.0
+        g[25] = 12.0 + rnd(g) * 10.0
+        return
+    }
+    g[24] = g[24] - dt
+    if (g[24] <= 0.0 && g[14] <= 0.0) {
+        let dx = g[7] - g[20]
+        let dy = g[8] - g[21]
+        let d = Math.sqrt(dx * dx + dy * dy) + 1.0
+        let miss = (rnd(g) - 0.5) * 0.7
+        let ux = dx / d
+        let uy = dy / d
+        fire_at(g, ux, uy, miss)
+        g[24] = 1.5
+    }
+}
+
+function fire_at(g, ux, uy, miss) {
+    let c = Math.cos(miss)
+    let s = Math.sin(miss)
+    let vx = (ux * c - uy * s) * 300.0
+    let vy = (ux * s + uy * c) * 300.0
+    fire(g, g[20], g[21], 0.0, vx - 300.0, vy, 2.0)
+}
+
+function kill_saucer(g, scored) {
+    burst(g, g[20], g[21], 24, 190.0)
+    g[19] = 0.0
+    g[25] = 12.0 + rnd(g) * 10.0
+    signal(g, 4)
+    if (scored) { add_score(g, 300.0) }
+}
+
+function drift(g, dt) {
+    let i = 0
+    while (i < ROCK_N) {
+        let r = ROCKS + i * 8
+        if (g[r] > 0.0) {
+            g[r + 1] = wrap(g[r + 1] + g[r + 3] * dt, g[1])
+            g[r + 2] = wrap(g[r + 2] + g[r + 4] * dt, g[2])
+            g[r + 5] = g[r + 5] + g[r + 6] * dt
+        }
+        i += 1
+    }
+    i = 0
+    while (i < SHOT_N) {
+        let b = SHOTS + i * 6
+        if (g[b] > 0.0) {
+            g[b] = g[b] - dt
+            g[b + 1] = wrap(g[b + 1] + g[b + 3] * dt, g[1])
+            g[b + 2] = wrap(g[b + 2] + g[b + 4] * dt, g[2])
+        }
+        i += 1
+    }
+    i = 0
+    while (i < BIT_N) {
+        let p = BITS + i * 6
+        if (g[p] > 0.0) {
+            g[p] = g[p] - dt
+            g[p + 1] = g[p + 1] + g[p + 3] * dt
+            g[p + 2] = g[p + 2] + g[p + 4] * dt
+        }
+        i += 1
+    }
+    g[17] = Math.max(g[17] - dt * 2.2, 0.0)
+}
+
+function rock_at(g, x, y, r) {
+    let i = 0
+    while (i < ROCK_N) {
+        let k = ROCKS + i * 8
+        if (g[k] > 0.0) {
+            if (near(g, x, y, g[k + 1], g[k + 2], r + rock_radius(g[k]))) { return k }
+        }
+        i += 1
+    }
+    return STATE_LEN
+}
+
+function collide(g) {
+    let i = 0
+    while (i < SHOT_N) {
+        let b = SHOTS + i * 6
+        if (g[b] > 0.0) {
+            let mine = g[b + 5] == 1.0
+            let k = rock_at(g, g[b + 1], g[b + 2], 2.0)
+            if (k < STATE_LEN) {
+                g[b] = 0.0
+                break_rock(g, k, mine)
+            } else if (mine && g[19] > 0.0) {
+                if (near(g, g[b + 1], g[b + 2], g[20], g[21], 20.0)) {
+                    g[b] = 0.0
+                    kill_saucer(g, true)
+                }
+            } else if (!mine && g[14] <= 0.0 && g[13] <= 0.0) {
+                if (near(g, g[b + 1], g[b + 2], g[7], g[8], SHIP_R)) {
+                    g[b] = 0.0
+                    lose_ship(g)
+                }
+            }
+        }
+        i += 1
+    }
+    if (g[14] > 0.0 || g[13] > 0.0) { return }
+    let hit = rock_at(g, g[7], g[8], SHIP_R - 3.0)
+    if (hit < STATE_LEN) {
+        break_rock(g, hit, true)
+        lose_ship(g)
+        return
+    }
+    if (g[19] > 0.0) {
+        if (near(g, g[7], g[8], g[20], g[21], SHIP_R + 16.0)) {
+            kill_saucer(g, true)
+            lose_ship(g)
+        }
+    }
+}
+
+function rocks_left(g) {
+    let n = 0
+    let i = 0
+    while (i < ROCK_N) {
+        if (g[ROCKS + i * 8] > 0.0) { n += 1 }
+        i += 1
+    }
+    return n
+}
+
+function rocks_init(g, w, h, seed) {
+    if (g.length < STATE_LEN) { return }
+    let i = 0
+    while (i < STATE_LEN) {
+        g[i] = 0.0
+        i += 1
+    }
+    g[0] = (seed % 65537)
+    g[1] = w
+    g[2] = h
+    place_ship(g)
+    start_wave(g)
+    g[15] = 0.0
+}
+
+function rocks_start(g) {
+    if (g.length < STATE_LEN) { return }
+    start_game(g)
+}
+
+function rocks_step(g, keys, aim, dt) {
+    if (g.length < STATE_LEN) { return }
+    drift(g, dt)
+    if (g[6] != 1.0) { return }
+    if (g[14] > 0.0) {
+        g[14] = g[14] - dt
+        if (g[14] <= 0.0) {
+            if (g[4] <= 0.0) {
+                g[6] = 2.0
+                g[14] = 0.0
+                g[19] = 0.0
+                return
+            }
+            place_ship(g)
+        }
+    } else {
+        fly(g, keys, aim, dt)
+    }
+    move_saucer(g, dt)
+    collide(g)
+    if (rocks_left(g) == 0) {
+        g[16] = g[16] + dt
+        if (g[16] > 1.4) { start_wave(g) }
+    }
+}
+
+</script>
+<script>
+{
+const $=i=>document.getElementById(i),cv=$('c'),x=cv.getContext('2d'),N=1384,DT=1/120,TAU=Math.PI*2;
+const calm=matchMedia('(prefers-reduced-motion:reduce)').matches,touchy=matchMedia('(pointer:coarse)').matches;
+const js=new Float32Array(N);
+let sim={G:()=>js,init:(w,h,s)=>rocks_init(js,w,h,s),start:()=>rocks_start(js),step:(k,a,d)=>rocks_step(js,k,a,d)};
+let W=800,H=600,S=1,paused=false,mode=0,overAt=0,acc=0,last=0,best=0,waveT=0;
+try{best=+localStorage.getItem('reddrift.best')||0}catch{}
+function size(){const w=innerWidth,h=innerHeight,d=Math.min(devicePixelRatio||1,2);cv.width=w*d;cv.height=h*d;
+  S=Math.sqrt(w*h/420000);W=w/S;H=h/S;x.setTransform(d*S,0,0,d*S,0,0);const g=sim.G();g[1]=W;g[2]=H}
+const seed=()=>1+Math.floor(Math.random()*65000);
+sim.init(W,H,seed());size();sim.init(W,H,seed());addEventListener('resize',size);
+
+// Run the compiled Blood module when it is served next to this page from a local server.
+if(/^(localhost|127\.0\.0\.1)$/.test(location.hostname))(async()=>{try{
+  const r=await fetch('rocks.wasm');if(!r.ok)return;
+  const {instance}=await WebAssembly.instantiate(await r.arrayBuffer(),{}),e=instance.exports;
+  e.__wasm_call_ctors?.();const p=e.blood_alloc(N*4,16)>>>0;if(!p)return;let v;
+  const G=()=>v&&v.buffer===e.memory.buffer?v:(v=new Float32Array(e.memory.buffer,p,N));
+  sim={G,init:(w,h,s)=>e.rocks_init(p,N,w,h,s),start:()=>e.rocks_start(p,N),step:(k,a,d)=>e.rocks_step(p,N,k,a,d)};
+  sim.init(W,H,seed());mode=0;card(0);console.log('Running compiled Blood');
+}catch(err){console.warn('Blood module not loaded, using the JavaScript translation',err)}})();
+
+// Sound
+let ac,out,noise,eng,mute=false;
+function audio(){if(ac){ac.resume();return}try{ac=new(window.AudioContext||webkitAudioContext)}catch{return}
+  out=ac.createGain();out.gain.value=mute?0:.5;out.connect(ac.destination);
+  noise=ac.createBuffer(1,ac.sampleRate,ac.sampleRate);const d=noise.getChannelData(0);for(let i=0;i<d.length;i++)d[i]=Math.random()*2-1;
+  const n=ac.createBufferSource(),f=ac.createBiquadFilter();eng=ac.createGain();n.buffer=noise;n.loop=true;f.type='lowpass';f.frequency.value=260;eng.gain.value=0;n.connect(f).connect(eng).connect(out);n.start()}
+function boom(fr,t,v){const n=ac.createBufferSource(),f=ac.createBiquadFilter(),g=ac.createGain(),c=ac.currentTime;n.buffer=noise;f.type='lowpass';f.frequency.setValueAtTime(fr,c);f.frequency.exponentialRampToValueAtTime(50,c+t);g.gain.setValueAtTime(v,c);g.gain.exponentialRampToValueAtTime(.001,c+t);n.connect(f).connect(g).connect(out);n.start(c,Math.random()*.5,t)}
+function tone(a,b,t,v,type='square',w=0){const o=ac.createOscillator(),g=ac.createGain(),c=ac.currentTime+w;o.type=type;o.frequency.setValueAtTime(a,c);o.frequency.exponentialRampToValueAtTime(b,c+t);g.gain.setValueAtTime(v,c);g.gain.exponentialRampToValueAtTime(.001,c+t);o.connect(g).connect(out);o.start(c);o.stop(c+t)}
+function sounds(e){if(!ac)return;if(e&1)tone(820,190,.11,.13);if(e&2)boom(1500,.25,.5);if(e&4)boom(700,.5,.9);if(e&8){boom(900,1.1,1.2);tone(300,40,.9,.25,'sawtooth')}
+  if(e&16)tone(110,220,.4,.2,'triangle');if(e&32)[0,.15,.3].forEach(w=>tone(500,700,.13,.09,'triangle',w));if(e&64)[523,659,784].forEach((f,i)=>tone(f,f,.16,.13,'square',i*.11))}
+
+// Input
+const map={ArrowLeft:1,KeyA:1,ArrowRight:2,KeyD:2,ArrowUp:4,KeyW:4,Space:8};let keys=0,stick=null,trig=new Set;
+addEventListener('keydown',e=>{if(e.target.tagName==='BUTTON'&&(e.code==='Enter'||e.code==='Space'))return;
+  if(map[e.code]){keys|=map[e.code];e.preventDefault()}
+  if(e.repeat)return;if(e.code==='KeyP'||e.code==='Escape')setPause(!paused);if(e.code==='KeyM')$('mute').click();
+  if(e.code==='Enter'||e.code==='Space')play()});
+addEventListener('keyup',e=>{if(map[e.code])keys&=~map[e.code]});
+addEventListener('blur',()=>{keys=0;stick=null;trig.clear();if(mode===1)setPause(true)});
+cv.addEventListener('pointerdown',e=>{e.preventDefault();audio();if(mode!==1||paused){play();return}
+  try{cv.setPointerCapture(e.pointerId)}catch{}
+  if(e.pointerType!=='mouse'&&e.clientX<innerWidth/2&&!stick)stick={id:e.pointerId,x:e.clientX,y:e.clientY,dx:0,dy:0};else trig.add(e.pointerId)});
+cv.addEventListener('pointermove',e=>{if(stick&&e.pointerId===stick.id){stick.dx=e.clientX-stick.x;stick.dy=e.clientY-stick.y;const d=Math.hypot(stick.dx,stick.dy);
+  if(d>70){stick.x+=stick.dx*(1-70/d);stick.y+=stick.dy*(1-70/d);stick.dx*=70/d;stick.dy*=70/d}}});
+for(const t of['pointerup','pointercancel'])cv.addEventListener(t,e=>{trig.delete(e.pointerId);if(stick?.id===e.pointerId)stick=null});
+addEventListener('contextmenu',e=>e.preventDefault());
+
+function card(m){$('card').hidden=m===1;$('pause').style.visibility=m===1||m===3?'visible':'hidden';$('pause').textContent=m===3?'Resume':'Pause';
+  if(m===1)return;const g=sim.G(),sc=Math.round(g[3]);
+  $('title').textContent=['Red Drift','','Wrecked','Paused'][m];
+  $('sub').textContent=m===2?`${sc.toLocaleString()} points, wave ${g[5]}${sc>=best&&sc?'. New best!':`. Best ${best.toLocaleString()}`}`:m===3?'':best?`Best ${best.toLocaleString()}`:'Shoot the rocks. Then shoot what they turn into.';
+  $('go').textContent=['Play','','Play again','Resume'][m];
+  $('how').textContent=touchy?'Left thumb: drag to steer, push further to thrust. Right thumb: hold to fire.':'Arrows or WASD to fly, Space to fire, P to pause.'}
+function setPause(p){if(mode!==1)return;paused=p;card(p?3:1);if(eng&&p)eng.gain.value=0}
+function play(){audio();if(paused){setPause(false);return}if(mode===1||(mode===2&&performance.now()-overAt<900))return;
+  sim.start();mode=1;shown=-1;card(1)}
+$('go').onclick=e=>{play();e.target.blur()};$('pause').onclick=e=>{setPause(!paused);e.target.blur()};
+$('mute').onclick=e=>{mute=!mute;if(out)out.gain.value=mute?0:.5;$('mute').textContent=mute?'Sound off':'Sound on';$('mute').setAttribute('aria-pressed',mute);e.target.blur()};
+
+// Drawing
+const stars=Array.from({length:90},()=>[Math.random(),Math.random(),Math.random()]);
+const rad=s=>s>2.5?46:s>1.5?26:14;
+function around(px,py,r,f){for(const ox of px<r?[0,W]:px>W-r?[0,-W]:[0])for(const oy of py<r?[0,H]:py>H-r?[0,-H]:[0]){x.save();x.translate(px+ox,py+oy);f();x.restore()}}
+function rock(g,k){const s=g[k],R=rad(s),sd=g[k+7],n=s>2.5?13:s>1.5?10:8,pt=[];
+  for(let i=0;i<n;i++){const j=Math.abs(Math.sin(sd+i*78.233)*43758.5)%1,a=i/n*TAU+(j-.5)*.25,r=R*(.78+j*.34);pt.push([Math.cos(a)*r,Math.sin(a)*r])}
+  around(g[k+1],g[k+2],R*1.2,()=>{x.rotate(g[k+5]);x.beginPath();pt.forEach(p=>x.lineTo(...p));x.closePath();x.fillStyle='#5a1018';x.fill();
+    x.save();x.clip();x.fillStyle='#7d1a20';x.beginPath();x.arc(-R*.3,-R*.35,R*.85,0,TAU);x.fill();x.fillStyle='#4a0c13';
+    for(let i=0;i<s;i++){const a=sd+i*2.3;x.beginPath();x.arc(Math.cos(a)*R*.42,Math.sin(a)*R*.42,R*(.13+.05*i),0,TAU);x.fill()}x.restore();
+    x.strokeStyle='#f6e7d2';x.lineWidth=2;x.lineJoin='round';x.stroke(outline(pt))})}
+function outline(pt){const p=new Path2D;pt.forEach(q=>p.lineTo(...q));p.closePath();return p}
+function draw(g,t){
+  x.fillStyle='#2a060b';x.fillRect(0,0,W,H);
+  const gl=x.createRadialGradient(W*.75,H*.2,0,W*.75,H*.2,Math.max(W,H)*.8);gl.addColorStop(0,'#5c0f18');gl.addColorStop(1,'#5c0f1800');x.fillStyle=gl;x.fillRect(0,0,W,H);
+  x.fillStyle='#f6e7d2';for(const s of stars){x.globalAlpha=.15+s[2]*.45;x.fillRect(s[0]*W,s[1]*H,1+s[2]*1.4,1+s[2]*1.4)}x.globalAlpha=1;
+  x.save();if(g[17]>0&&!calm)x.translate((Math.random()-.5)*16*g[17],(Math.random()-.5)*16*g[17]);
+  for(let i=0;i<64;i++)if(g[104+i*8]>0)rock(g,104+i*8);
+  x.lineCap='round';
+  for(let i=0;i<128;i++){const p=616+i*6;if(g[p]>0){x.globalAlpha=g[p]/g[p+5];x.fillStyle=i%3?'#ff5136':'#f6e7d2';const z=1.5+2.5*g[p]/g[p+5];x.fillRect(g[p+1]-z/2,g[p+2]-z/2,z,z)}}x.globalAlpha=1;
+  for(let i=0;i<12;i++){const b=32+i*6;if(g[b]>0){const v=Math.hypot(g[b+3],g[b+4])||1,l=g[b+5]===1?11:7;x.strokeStyle=g[b+5]===1?'#fff6e6':'#ffb02e';x.lineWidth=3;x.beginPath();x.moveTo(g[b+1],g[b+2]);x.lineTo(g[b+1]-g[b+3]/v*l,g[b+2]-g[b+4]/v*l);x.stroke()}}
+  if(g[19]>0){x.save();x.translate(g[20],g[21]);x.strokeStyle='#ffb02e';x.fillStyle='#6b2a08';x.lineWidth=2;x.beginPath();x.arc(0,-4,9,Math.PI,0);x.closePath();x.fill();x.stroke();x.beginPath();x.ellipse(0,0,21,7,0,0,TAU);x.fill();x.stroke();
+    x.fillStyle='#ffd27a';for(let i=-1;i<2;i++)if((Math.floor(t*6)+i)%3){x.beginPath();x.arc(i*10,1,2,0,TAU);x.fill()}x.restore()}
+  if(mode===1&&g[14]<=0)around(g[7],g[8],24,()=>{x.rotate(g[11]);
+    if(g[18]>0){x.fillStyle='#ff5136';x.beginPath();x.moveTo(-8,-5);x.lineTo(-17-Math.random()*9,0);x.lineTo(-8,5);x.fill()}
+    x.beginPath();x.moveTo(17,0);x.lineTo(-12,-10);x.lineTo(-7,0);x.lineTo(-12,10);x.closePath();x.fillStyle='#f6e7d2';x.fill();x.strokeStyle='#2a060b';x.lineWidth=1.5;x.beginPath();x.moveTo(8,0);x.lineTo(-4,0);x.stroke();
+    if(g[13]>0){x.globalAlpha=Math.min(1,g[13])*(.55+.3*Math.sin(t*12));x.strokeStyle='#f6e7d2';x.lineWidth=1.5;x.beginPath();x.arc(0,0,23,0,TAU);x.stroke()}});
+  x.restore();
+  if(stick&&mode===1){x.save();x.scale(1/S,1/S);x.strokeStyle='#f6e7d2';x.globalAlpha=.3;x.lineWidth=2;x.beginPath();x.arc(stick.x,stick.y,70,0,TAU);x.stroke();x.beginPath();x.arc(stick.x,stick.y,34,0,TAU);x.stroke();x.globalAlpha=.6;x.fillStyle='#f6e7d2';x.beginPath();x.arc(stick.x+stick.dx,stick.y+stick.dy,16,0,TAU);x.fill();x.restore()}
+}
+let shown=-1,livesN=-1;
+function hud(g){const s=Math.round(g[3]);if(s!==shown)$('score').textContent=(shown=s).toLocaleString();
+  const l=mode===1?Math.max(0,g[4]):0;if(l!==livesN){livesN=l;$('lives').innerHTML='<svg viewBox="0 0 16 20"><path d="M8 2l6 16-6-4-6 4z"/></svg>'.repeat(Math.min(l,8));$('lives').setAttribute('aria-label',`Lives: ${l}`)}}
+function frame(ms){const t=ms/1000,d=Math.min(.1,t-last||0);last=t;let g=sim.G();
+  if(!paused){acc+=d;let k=keys|(trig.size?8:0),aim=0;
+    if(stick){const r=Math.hypot(stick.dx,stick.dy);if(r>10){k|=32;aim=Math.atan2(stick.dy,stick.dx)}if(r>34)k|=4}
+    while(acc>=DT){sim.step(k,aim,DT);acc-=DT}g=sim.G();
+    const e=g[15];g[15]=0;if(mode===1){sounds(e);if(e&16){$('wave').textContent=`Wave ${g[5]}`;$('wave').className='on';waveT=t+1.4}if(eng)eng.gain.setTargetAtTime(g[18]>0?.55:0,ac.currentTime,.04)}
+    if(waveT&&t>waveT){$('wave').className='';waveT=0}
+    if(mode===1&&g[6]===2){mode=2;overAt=performance.now();card(2);const s=Math.round(g[3]);if(s>best){best=s;try{localStorage.setItem('reddrift.best',s)}catch{}}}}
+  hud(g);draw(g,t);requestAnimationFrame(frame)}
+card(0);requestAnimationFrame(frame);
+}
+</script>
+</body>
+</html>
